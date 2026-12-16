@@ -1,0 +1,185 @@
+x-service: &service
+  restart: unless-stopped
+  depends_on: &service-deps
+    postgres-primary:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+  environment: &service-env
+    KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+
+x-kafka: &kafka
+  image: apache/kafka:3.9.0
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+    interval: 5s
+    timeout: 10s
+    retries: 30
+    start_period: 20s
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+  # Кворум контроллеров KRaft (Raft): 3 голоса, переживает потерю одного
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+services:
+  postgres-primary:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command: ["postgres", "-c", "wal_level=replica", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./.infra/postgres/00-databases.sql:/docker-entrypoint-initdb.d/00-databases.sql:ro
+      - ./.infra/postgres/01-replication-hba.sh:/docker-entrypoint-initdb.d/01-replication-hba.sh:ro
+      - pg-primary:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  postgres-replica:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    user: postgres
+    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
+    environment:
+      REPLICATION_PASSWORD: replicator_pass
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    ports:
+      - "15433:5432"
+    volumes:
+      - ./.infra/postgres/replica-entrypoint.sh:/replica-entrypoint.sh:ro
+      - pg-replica:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -tAc 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 5s
+      retries: 30
+      start_period: 20s
+
+  kafka-1:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092
+
+  kafka-2:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092
+
+  kafka-3:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9092
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for topic in registration.events seat.events payment.events; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \
+            --create --if-not-exists --topic "$$topic" \
+            --partitions 3 --replication-factor 3 --config min.insync.replicas=2
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --describe
+    restart: "no"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_CLUSTERS_0_NAME: course-registration
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    ports:
+      - "8080:8080"
+
+  registration-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: registration } }
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://registration_user:registration_pass@postgres-primary:5432/registration_db
+      SEAT_URL: http://seat-service:8000
+      PAYMENT_URL: http://payment-service:8000
+      PREPARE_TIMEOUT_SECONDS: "3"
+    ports:
+      - "8001:8000"
+
+  seat-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: seat } }
+    depends_on:
+      <<: *service-deps
+      postgres-replica:
+        condition: service_healthy
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://seat_user:seat_pass@postgres-primary:5432/seat_db
+      READ_DATABASE_URL: postgresql+asyncpg://seat_user:seat_pass@postgres-replica:5432/seat_db
+      COORDINATOR_URL: http://registration-service:8000
+    ports:
+      - "8002:8000"
+
+  payment-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: payment } }
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://payment_user:payment_pass@postgres-primary:5432/payment_db
+      COORDINATOR_URL: http://registration-service:8000
+    ports:
+      - "8003:8000"
+
+  notification-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: notification } }
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://notification_user:notification_pass@postgres-primary:5432/notification_db
+    ports:
+      - "8004:8000"
+
+  stats-service:
+    <<: *service
+    build: { context: ., args: { SERVICE: stats } }
+    environment:
+      <<: *service-env
+      DATABASE_URL: postgresql+asyncpg://stats_user:stats_pass@postgres-primary:5432/stats_db
+    ports:
+      - "8005:8000"
+
+volumes:
+  pg-primary:
+  pg-replica:
