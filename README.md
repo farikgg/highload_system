@@ -99,19 +99,6 @@ sequenceDiagram
 
 **Блокирующая природа 2PC.** Проголосовав YES, участник не может сам ни закоммитить, ни откатить. Пока координатор недоступен, место и деньги остаются удержанными (сценарий `crash-votes`). Это фундаментальное ограничение 2PC. Его снимают 3PC, консенсус для координатора или Saga с компенсациями.
 
-## Соответствие критериям
-
-| Критерий | Реализация | Как показать |
-|---|---|---|
-| **Architecture** | 5 сервисов, база на сервис, синхронный 2PC для атомарной части и асинхронные события для остального | `docs/architecture.jpg` |
-| **Data Models & Storage** | реляционная модель: ограничения `CHECK (reserved <= capacity)`, `CHECK (held <= balance)`; частичный уникальный индекс «один студент — одно активное место»; индекс по `student_id`; JSONB в outbox | `models.py`, `show_db.sh` |
-| **Encoding** | события — JSON-конверт с `schema_version`; `RegistrationCommitted` v2 добавил поле `amount` как optional; Stats читает и v1, и v2; неизвестные поля и типы событий игнорируются (forward compatibility) | `shared/events.py`, `stats_service/handlers.py` |
-| **Replication** | PostgreSQL streaming replication (`pg_basebackup -R`, слот `replica_1`), чтение каталога с реплики (заголовок `X-Read-From: replica`); Kafka RF=3, `min.insync.replicas=2`, `acks=all` | `show_db.sh`, `docker compose stop kafka-2` |
-| **Partitioning** | `registrations PARTITION BY HASH (course_id)` × 4, partition pruning; топики по 3 партиции, ключ `course_id` — порядок событий одного курса | `show_db.sh` (EXPLAIN) |
-| **Transactions & Consistency** | 2PC между сервисами; локально — `SELECT ... FOR UPDATE`, CAS-переход состояния, outbox в той же транзакции, что и решение | `demo.sh concurrency` — ровно 5 из 50 |
-| **DS Fundamentals** | таймауты как детектор отказа, частичные отказы, повторная доставка, «надгробия», recovery, блокировка 2PC | `demo.sh timeout`, `crash-votes`, `crash-decision` |
-| **Consistency & Consensus** | 2PC — атомарный коммит (все участники должны согласиться); KRaft — Raft-кворум из 3 контроллеров выбирает лидера метаданных Kafka | `docker compose stop kafka-1` → кластер работает |
-| **EDA** | transactional outbox, at-least-once, идемпотентные консьюмеры (`processed_events`), consumer groups, CQRS read-модель в Stats | Kafka UI → Topics / Consumers |
 
 ## Сценарии для демонстрации вручную (Swagger)
 
@@ -123,7 +110,7 @@ sequenceDiagram
 6. **Падение координатора.** `PUT :8001/admin/crash` с телом `{"point": "after_votes"}` или `{"point": "after_decision"}`, затем регистрация. Процесс завершится, Docker его перезапустит, recovery доведёт транзакцию. Смотреть: `GET :8001/tpc/log`.
 7. **Отказ брокера Kafka.** `docker compose stop kafka-2` → регистрации проходят, события публикуются (ISR = 2 ≥ min.insync). Если остановить два брокера, публикация встанет. Решения при этом не теряются: они в outbox и уйдут после восстановления.
 
-## Оценка нагрузки (на салфетке)
+## Оценка нагрузки
 
 Пик регистрации: 10 000 студентов × 5 курсов за первые 10 минут.
 
@@ -145,19 +132,3 @@ $$
 - **Асинхронная реплика.** Каталог с реплики может отставать (replication lag). Счётчик `reserved` в каталоге информационный, а решение о месте всегда принимается на primary под `FOR UPDATE`.
 - **Failover PostgreSQL вручную.** В продакшене — Patroni + etcd.
 - **Удержания без TTL.** Если удержание в PREPARED, а координатор так и не поднялся, оно висит. Это честное поведение 2PC: сам участник отменить его не вправе.
-
-## Проверка
-
-Все сценарии проверены автоматическим e2e-прогоном (5 сервисов, реальный PostgreSQL 16 primary + replica, Kafka заменена in-memory брокером):
-
-- успех;
-- повтор;
-- нет денег;
-- decline;
-- таймаут с запоздалым PREPARE;
-- 50 конкурентных регистраций → ровно 5 COMMITTED;
-- падение координатора до и после решения;
-- протокол завершения у участников;
-- partition pruning;
-- события v1/v2;
-- идемпотентность консьюмера.
